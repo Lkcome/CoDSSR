@@ -25,14 +25,6 @@ datasets:
 network_g:
   type: CoDSSR
   upscale: 4
-  aggregation: adaptive
-  scan_mode: dynamic_dual
-  modulate_c: true
-  modulate_delta: true
-  conditioning: connection
-  pixel_bypass: true
-  wavelet_refinement: true
-  cluster_size: 2
 path:
   pretrain_network_g: null
   strict_load_g: false

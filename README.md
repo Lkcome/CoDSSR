@@ -91,28 +91,6 @@ To evaluate other collections, copy the `test` dataset entry to `test_2` or `tes
 - Metrics use 8-bit restored images and discard a border equal to the scale on all sides. PSNR and SSIM use luminance. MAE and RMSE use luminance normalized by 255.
 - Dice and clDice use an Otsu threshold computed on the cropped grayscale HR image. The threshold applies to the restored image and, when manual masks are absent, to the HR image. Scores are averaged per image.
 
-## Ablations
-
-Change the same `network_g` options in training and testing. Give each variant its own experiment name and point testing to its matching checkpoint. Each row starts from the full model.
-
-| Variant | Settings under `network_g` |
-|---|---|
-| Uniform cluster pooling | `aggregation: uniform` |
-| Fixed dual ordering | `scan_mode: fixed_dual` |
-| Disable both state modulations | `modulate_c: false`, `modulate_delta: false` |
-| Remove pixel bypass | `pixel_bypass: false` |
-| Remove wavelet refinement | `wavelet_refinement: false` |
-| CSH only | `scan_mode: csh_only` |
-| RACS only | `scan_mode: racs_only` |
-| Readout modulation only | `modulate_delta: false` |
-| Step modulation only | `modulate_c: false` |
-| Current structure only | `conditioning: current` |
-| Pixel-level scanning | `cluster_size: 1`, `pixel_bypass: false` |
-
-```bash
-python -m basicsr.train -opt options/train/CoDSSR_x4.yml --force_yml name=CoDSSR_uniform_x4 network_g:aggregation=uniform
-```
-
 ## Acknowledgments
 
 The backbone is adapted from [MambaIRv2](https://github.com/csguoh/MambaIR). The training and evaluation code uses a subset of [BasicSR](https://github.com/XPixelGroup/BasicSR) adapted for paired PAM images, tiled inference and structure metrics. [Mamba](https://github.com/state-spaces/mamba) provides the selective scan operator. See [LICENSE](LICENSE).
