@@ -1,0 +1,10 @@
+# Install the matching PyTorch and CUDA extensions as described in README.md.
+numpy==1.26.4
+opencv-python-headless==4.10.0.84
+scikit-image==0.24.0
+PyYAML==6.0.2
+einops==0.8.1
+tqdm==4.67.1
+transformers==4.53.2
+packaging
+ninja

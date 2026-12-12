@@ -1,0 +1,34 @@
+# Local data and generated artifacts
+datasets/
+external_datasets/
+experiments/
+results/
+tb_logger/
+runs/
+wandb/
+weights/
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+*.state
+*.safetensors
+*.onnx
+*.npy
+*.npz
+*.log
+*.csv
+events.out.tfevents.*
+*.zip
+*.tar*
+*.whl
+
+# Local environment
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+.idea/
+.vscode/
+.DS_Store

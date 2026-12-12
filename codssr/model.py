@@ -11,8 +11,8 @@ from torch.nn.init import trunc_normal_
 from einops import repeat
 from mamba_ssm.ops.selective_scan_interface import selective_scan_fn, selective_scan_ref
 
-from .paths import ScanWeightHead
-from .scan import fused_paths
+from .paths import ScanWeightHead, build_csh_indices, build_racs_indices
+from .scan import csh_gpu, fused_paths, racs_gpu
 
 
 def to_2tuple(value):
@@ -305,7 +305,32 @@ class ClusterContext(nn.Module):
                          fuse=(3, 1))
         self.opts.update(scan_opts or {})
 
-        self.cluster_size = 2
+        self.cluster_size = kwargs.get('cluster_size', 2)
+        self.aggregation = kwargs.get('aggregation', 'adaptive')
+        self.scan_mode = kwargs.get('scan_mode', 'dynamic_dual')
+
+    def paths(self, theta, importance):
+        if self.scan_mode == 'dynamic_dual':
+            return fused_paths(theta, importance, self.opts)
+        if self.scan_mode == 'fixed_dual':
+            return fused_paths(torch.zeros_like(theta), torch.full_like(importance, 0.5), self.opts)
+        b, h, w = theta.shape
+        variants = []
+        for shift in (0, self.opts['stripe'] // 2):
+            csh = self.scan_mode == 'csh_only'
+            keys = ('stripe', 'kappa', 'block_base') if csh else ('ds', 'steps')
+            args = {key: self.opts[key] for key in keys}
+            if csh:
+                args['shift'] = shift
+            if theta.is_cuda:
+                fn = csh_gpu if csh else racs_gpu
+                index = fn(theta, importance, **args)
+            else:
+                fn = build_csh_indices if csh else build_racs_indices
+                index = torch.stack([fn(h, w, theta[i:i+1], importance[i:i+1], **args) for i in range(b)])
+            source = torch.zeros_like(index) if csh else torch.ones_like(index)
+            variants.append((index, index.argsort(1), source))
+        return variants
 
     def forward(self, x, x_size):
         b, _, c = x.shape
@@ -313,16 +338,21 @@ class ClusterContext(nn.Module):
         s = self.cluster_size
         features = self.encoder(x.transpose(1, 2).reshape(b, c, h, w))
         # Local soft assignments retain the grid needed by CSH and RACS.
-        patches = F.pixel_unshuffle(features, s).reshape(b, features.shape[1], s * s, h // s, w // s)
-        similarity = F.cosine_similarity(patches, patches.mean(2, keepdim=True), dim=1)
-        salience = F.pixel_unshuffle(self.maps(features)[:, 1:2], s)
-        weights = (similarity + salience).softmax(1)
-        centers = (patches * weights[:, None]).sum(2)
+        if s == 1:
+            centers, weights = features, None
+        else:
+            patches = F.pixel_unshuffle(features, s).reshape(b, features.shape[1], s * s, h // s, w // s)
+            similarity = F.cosine_similarity(patches, patches.mean(2, keepdim=True), dim=1)
+            salience = F.pixel_unshuffle(self.maps(features)[:, 1:2], s)
+            weights = (similarity + salience).softmax(1)
+            if self.aggregation == 'uniform':
+                weights = torch.full_like(weights, 1 / (s * s))
+            centers = (patches * weights[:, None]).sum(2)
         maps = self.maps(centers)
         theta, importance = maps[:, 0].tanh() * math.pi, maps[:, 1].sigmoid()
         variants = []
         ch, cw = h // s, w // s
-        for index, inverse, origin in fused_paths(theta, importance, self.opts):
+        for index, inverse, origin in self.paths(theta, importance):
             coords = torch.stack((index // cw / max(ch - 1, 1), index % cw / max(cw - 1, 1)), -1)
             displacement = coords - torch.cat((coords[:, :1], coords[:, :-1]), 1)
             flags = F.one_hot(origin, 2).to(x.dtype)
@@ -355,6 +385,8 @@ class ASSM(nn.Module):
         super().__init__()
         hidden = int(dim * mlp_ratio)
         self.variant = scan_layer_idx % 2
+        self.pixel_bypass = kwargs.get('pixel_bypass', True)
+        self.conditioning = kwargs.get('conditioning', 'connection')
         self.modulate_c, self.modulate_delta = modulate_c, modulate_delta
         self.c_scale, self.delta_scale = c_scale, delta_scale
         self.selectiveScan = Selective_Scan(d_model=hidden, d_state=d_state, expand=1)
@@ -375,10 +407,12 @@ class ASSM(nn.Module):
         group_features, theta, importance, variants, assignments, s = context
         index, inverse, source, geometry = variants[self.variant]
         image = x.transpose(1, 2).reshape(b, c, h, w)
-        centers = pool_clusters(image, assignments, s).flatten(2).transpose(1, 2)
+        centers = x if s == 1 else pool_clusters(image, assignments, s).flatten(2).transpose(1, 2)
         structure = semantic_neighbor(group_features + self.current_structure(centers), index)
         previous = torch.cat((structure[:, :1], structure[:, :-1]), 1)
         descriptor = torch.cat((structure, previous, structure - previous, geometry), -1)
+        if self.conditioning == 'current':
+            descriptor = torch.cat((structure, torch.zeros_like(descriptor[..., structure.shape[-1]:])), -1)
         connection = self.connection(descriptor)
         prompt = self.c_scale * self.c_out(connection).tanh() if self.modulate_c else None
         delta = self.delta_scale * self.delta_out(connection).tanh() if self.modulate_delta else None
@@ -387,12 +421,17 @@ class ASSM(nn.Module):
         weights = semantic_neighbor(weights, index).gather(2, source.unsqueeze(-1))
         projected = self.in_proj(image)
         projected = projected * self.CPE(projected).sigmoid()
-        pooled = pool_clusters(projected, assignments, s)
+        pooled = projected if s == 1 else pool_clusters(projected, assignments, s)
         sequence = semantic_neighbor(pooled.flatten(2).transpose(1, 2), index) * weights
         scanned = self.selectiveScan(sequence, prompt=prompt, delta_offset=delta)
         scanned = semantic_neighbor(scanned, inverse).transpose(1, 2).reshape_as(pooled)
         # Carry unpooled details unchanged; diffuse only the cluster context correction.
-        output = projected + F.interpolate(scanned - pooled, size=(h, w), mode='nearest')
+        if s == 1:
+            output = scanned
+        elif self.pixel_bypass:
+            output = projected + F.interpolate(scanned - pooled, size=(h, w), mode='nearest')
+        else:
+            output = F.interpolate(scanned, size=(h, w), mode='nearest')
         return self.out_proj(self.out_norm(output.flatten(2).transpose(1, 2)))
 
 
@@ -927,10 +966,20 @@ class Upsample(nn.Sequential):
 class CoDSSR(nn.Module):
     """Full CoDSSR with a scale-specific PixelShuffle reconstruction head."""
 
-    def __init__(self, upscale=4):
+    def __init__(self, upscale=4, *, aggregation='adaptive', scan_mode='dynamic_dual',
+                 modulate_c=True, modulate_delta=True, conditioning='connection',
+                 pixel_bypass=True, wavelet_refinement=True, cluster_size=2):
         super().__init__()
         if type(upscale) is not int or upscale not in (2, 4, 8):
             raise ValueError("upscale must be 2, 4 or 8")
+        if aggregation not in ('adaptive', 'uniform') or conditioning not in ('connection', 'current'):
+            raise ValueError('Invalid aggregation or conditioning')
+        if scan_mode not in ('dynamic_dual', 'fixed_dual', 'csh_only', 'racs_only'):
+            raise ValueError('Invalid scan_mode')
+        if type(cluster_size) is not int or cluster_size not in (1, 2, 4):
+            raise ValueError('cluster_size must be 1, 2 or 4')
+        if not all(type(x) is bool for x in (modulate_c, modulate_delta, pixel_bypass, wavelet_refinement)):
+            raise TypeError('Modulation, pixel bypass and wavelet options must be boolean')
         img_size, patch_size, in_chans = 64, 1, 3
         embed_dim, d_state = 174, 16
         depths, num_heads = (6, ) * 6, (6, ) * 6
@@ -941,6 +990,9 @@ class CoDSSR(nn.Module):
         img_range, wre_hf_ratio = 1.0, 0.5
         resi_connection = '1conv'
         kwargs = dict(
+            cluster_size=cluster_size, scan_mode=scan_mode, aggregation=aggregation,
+            conditioning=conditioning, pixel_bypass=pixel_bypass,
+            modulate_c=modulate_c, modulate_delta=modulate_delta,
             structure_dim=16,
             modulation_rank=16,
             c_scale=0.1,
@@ -1032,6 +1084,8 @@ class CoDSSR(nn.Module):
                     nn.init.zeros_(head.bias)
             nn.init.zeros_(group.wavelet_enhance.fuse[-1].weight)
             nn.init.zeros_(group.wavelet_enhance.fuse[-1].bias)
+            if not wavelet_refinement:
+                group.wavelet_enhance = nn.Identity()
 
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):

@@ -1,0 +1,60 @@
+name: test_CoDSSR_x4
+model_type: CoDSSRModel
+scale: 4
+num_gpu: 1
+manual_seed: 10
+datasets:
+  test:
+    name: Duke
+    type: PairedImageDataset
+    dataroot_gt: datasets/Duke/valid/HR_x4
+    dataroot_lq: datasets/Duke/valid/LR_S4
+    filename_tmpl: '{}_pam44'
+    mask_root: null
+network_g:
+  type: CoDSSR
+  upscale: 4
+  aggregation: adaptive
+  scan_mode: dynamic_dual
+  modulate_c: true
+  modulate_delta: true
+  conditioning: connection
+  pixel_bypass: true
+  wavelet_refinement: true
+  cluster_size: 2
+path:
+  pretrain_network_g: experiments/CoDSSR_x4/models/net_g_latest.pth
+  strict_load_g: true
+  param_key_g: params
+val:
+  save_img: true
+  suffix: null
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 4
+      test_y_channel: true
+    ssim:
+      type: calculate_ssim
+      crop_border: 4
+      test_y_channel: true
+    mae:
+      type: pam_metric
+      metric: mae
+      crop_border: 4
+      better: lower
+    rmse:
+      type: pam_metric
+      metric: rmse
+      crop_border: 4
+      better: lower
+    dice:
+      type: pam_metric
+      metric: dice
+      crop_border: 4
+      better: higher
+    cldice:
+      type: pam_metric
+      metric: cldice
+      crop_border: 4
+      better: higher
